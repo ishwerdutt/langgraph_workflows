@@ -5,6 +5,7 @@
 > - **Chapter 2 (Video 5):** *Sequential Workflows in LangGraph* ([YouTube](https://www.youtube.com/watch?v=bAWujyAl1Kk))
 > - **Chapter 3 (Video 6):** *Parallel Workflows in LangGraph* ([YouTube](https://www.youtube.com/watch?v=O6ryuSpqdOw&list=PLKnIA16_RmvYsvB8qkUQuJmJNuiCUJFPL&index=7))
 > - **Chapter 4 (Video 7):** *Conditional Workflows in LangGraph* ([YouTube](https://www.youtube.com/watch?v=I-dvZqTz-Wc&list=PLKnIA16_RmvYsvB8qkUQuJmJNuiCUJFPL&index=8))
+> - **Chapter 5 (Video 8):** *Iterative Workflows in LangGraph* ([YouTube](https://www.youtube.com/watch?v=7CbSqrovcsE&list=PLKnIA16_RmvYsvB8qkUQuJmJNuiCUJFPL&index=9))
 >
 > Expanded with patterns, visualizations, and code examples from the official **LangGraph Python Graph API** documentation.
 > *(Note: Since raw video/caption streaming was not directly available, the chapter structure and topic flow follow the indexed video breakdowns, while code examples and runtime details are aligned with official LangGraph docs.)*
@@ -1566,3 +1567,266 @@ graph = builder.compile()
 2. **Type-hint routing functions with `Literal[...]`:** Returning a `Literal` of valid node names enables LangGraph to validate paths and render accurate graph visualizations.
 3. **Separate decision logic from work:** Keep nodes focused on updating state, and keep routing functions focused purely on inspecting state and returning the next node name.
 4. **Structured outputs make LLM routing reliable:** Pairing `with_structured_output(...)` with `Literal` fields guarantees the LLM returns an exact value your routing function can branch on safely.
+
+
+---
+
+## Chapter 5: Iterative Workflows in LangGraph (Video 8)
+
+### 5.1 Building the Intuition: Why Loops Matter
+
+Think about how you write an important email, a blog post, or a piece of code. You rarely write it once and hit send. Instead, you follow a natural **feedback loop**:
+
+1. **Draft:** You write a first version.
+2. **Critique:** You (or a reviewer) read it and spot what's weak—maybe it's too long, unclear, or misses the point.
+3. **Refine:** You rewrite it using that feedback.
+4. **Repeat:** You check it again. Once it's good enough (or you're out of time), you stop.
+
+In Chapters 2, 3, and 4, every graph we built was a **DAG (Directed Acyclic Graph)**—data always moved forward and never went back. That works great when you know the exact steps in advance, but **true agentic behavior requires self-correction**.
+
+In LangGraph, an **Iterative Workflow** is simply a graph with a **cycle (loop)**: a conditional edge that can point *backward* to an earlier node instead of forward to `END`.
+
+```mermaid
+flowchart LR
+    START([START]) --> gen[generate_tweet]
+    gen --> eval[evaluate_tweet]
+    eval -->|needs_improvement & iter < max| opt[optimize_tweet]
+    opt --> eval
+    eval -->|approved OR iter >= max| END([END])
+```
+
+---
+
+### 5.2 How to Design an Iterative Workflow in LangGraph
+
+Before writing any code, let's think through the **four design questions** you should ask whenever you build a loop in LangGraph:
+
+#### 1. What does the State need to remember?
+In a loop, nodes run multiple times. So your `State` needs three kinds of fields:
+- **Working data:** The current draft (`tweet`), current `evaluation`, and current `feedback`.
+- **Loop control:** `iteration` (which attempt we're on) and `max_iteration` (when to force-stop).
+- **Audit history (with Reducers):** If `generate_tweet` and `optimize_tweet` both write to `tweet`, `tweet` only holds the *latest* version. If you want to see every draft and every piece of feedback, add `tweet_history` and `feedback_history` using `Annotated[list[str], operator.add]` so each pass **appends** instead of overwriting.
+
+#### 2. How do we separate the roles?
+A common mistake is asking one node to both write and critique. Keeping them separate gives much better results:
+- **Generator (`generate_tweet`):** Focuses purely on creating Draft 1.
+- **Evaluator (`evaluate_tweet`):** Acts like a strict editor. Uses `with_structured_output(...)` so it *must* return a clean `approved` / `needs_improvement` decision plus actionable `feedback`.
+- **Optimizer (`optimize_tweet`):** Takes the current `tweet` + `feedback`, rewrites it, and increments `iteration`.
+
+#### 3. How do we wire the loop?
+You don't need a special "loop" API in LangGraph. You build it with two ordinary pieces:
+1. A **conditional edge** from `evaluate` that routes to either `optimize` or `END`.
+2. A **normal edge** from `optimize` back to `evaluate` (`builder.add_edge("optimize", "evaluate")`).
+
+#### 4. How do we prevent infinite loops?
+What if the Evaluator is too strict and *never* approves?
+- **In your router:** Always check `state["iteration"] >= state["max_iteration"]` as an exit condition.
+- **In LangGraph's runtime:** LangGraph also has a built-in `recursion_limit` (default `25` supersteps) that raises an error if a graph runs too long. You can adjust it via `graph.invoke(input, config={"recursion_limit": 50})`.
+
+```mermaid
+sequenceDiagram
+    participant S as State
+    participant G as generate_tweet
+    participant E as evaluate_tweet
+    participant O as optimize_tweet
+
+    G->>S: Draft 1 + tweet_history=[Draft 1]
+    E->>S: "needs_improvement" + feedback_history=[F1]
+    Note over E,O: Router sees needs_improvement & iter (1) < max (5)
+    O->>S: Draft 2 + iter=2 + tweet_history=[Draft 1, Draft 2]
+    E->>S: "approved" + feedback_history=[F1, F2]
+    Note over E: Router sees "approved" -> END
+```
+
+---
+
+### 5.3 Step-by-Step Implementation: Tweet Generator, Evaluator & Optimizer
+
+Instead of reading one big script, let's build this iterative workflow piece by piece and understand the logic behind each step.
+
+#### Step 1: Set Up LLMs and the Evaluator's Structured Output
+
+Notice we use **three** LLM roles:
+- `generator_llm` & `optimizer_llm` use `temperature=0.7` so they are creative.
+- `evaluator_llm` uses `temperature=0.0` so its judging is strict and consistent.
+- We wrap `evaluator_llm` with `with_structured_output(TweetEvaluation)` so the judge **must** return an exact `"approved"` or `"needs_improvement"` decision—never free-form text that our router would fail to parse.
+
+```python
+import operator
+from typing import TypedDict, Literal, Annotated
+from pydantic import BaseModel, Field
+from langchain_openai import ChatOpenAI
+from langchain_core.messages import SystemMessage, HumanMessage
+from langgraph.graph import StateGraph, START, END
+
+generator_llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.7)
+evaluator_llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.0)
+optimizer_llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.7)
+
+class TweetEvaluation(BaseModel):
+    evaluation: Literal["approved", "needs_improvement"] = Field(
+        description="Whether the tweet meets quality standards."
+    )
+    feedback: str = Field(
+        description="Constructive feedback explaining what works and what to improve."
+    )
+
+structured_evaluator = evaluator_llm.with_structured_output(TweetEvaluation)
+```
+
+#### Step 2: Define the Graph State
+
+Every node reads from and writes to `TweetState`. Notice the two `Annotated[list[str], operator.add]` fields:
+- `tweet` and `feedback` are overwritten on each pass so they always hold the **current** draft and critique.
+- `tweet_history` and `feedback_history` use `operator.add` so every draft and critique is **appended** across iterations.
+
+```python
+class TweetState(TypedDict):
+    topic: str
+    tweet: str
+    evaluation: Literal["approved", "needs_improvement"]
+    feedback: str
+    iteration: int
+    max_iteration: int
+
+    # Accumulated across iterations via operator.add
+    tweet_history: Annotated[list[str], operator.add]
+    feedback_history: Annotated[list[str], operator.add]
+```
+
+#### Step 3: Build the Three Nodes
+
+Each node has one focused job and returns a **partial dict** containing only the keys it updates:
+
+1. **`generate_tweet`** — Creates the first draft from `state["topic"]` and records it in `tweet_history` (as a 1-element list `[response]` so `operator.add` can concatenate it).
+```python
+def generate_tweet(state: TweetState) -> dict:
+    messages = [
+        SystemMessage(content="You are a witty, concise tech Twitter/X creator."),
+        HumanMessage(content=(
+            f"Write a short, engaging tweet about: {state['topic']}. "
+            "Keep it under 280 characters, punchy, and avoid generic hashtags."
+        )),
+    ]
+    response = generator_llm.invoke(messages).content
+    return {
+        "tweet": response,
+        "tweet_history": [response],
+    }
+```
+
+2. **`evaluate_tweet`** — Judges `state["tweet"]` using `structured_evaluator` and saves the decision + feedback.
+```python
+def evaluate_tweet(state: TweetState) -> dict:
+    messages = [
+        SystemMessage(content=(
+            "You are a strict social media editor. Reject tweets that are generic, "
+            "too long (>280 chars), or lack a strong hook."
+        )),
+        HumanMessage(content=(
+            f"Evaluate this tweet on '{state['topic']}':\n\n{state['tweet']}"
+        )),
+    ]
+    result = structured_evaluator.invoke(messages)
+    return {
+        "evaluation": result.evaluation,
+        "feedback": result.feedback,
+        "feedback_history": [result.feedback],
+    }
+```
+
+3. **`optimize_tweet`** — Rewrites `state["tweet"]` using `state["feedback"]`, **increments `iteration`**, and appends the new draft to `tweet_history`.
+```python
+def optimize_tweet(state: TweetState) -> dict:
+    messages = [
+        SystemMessage(content="You are a senior copywriter refining a tweet based on editor feedback."),
+        HumanMessage(content=(
+            f"Original tweet:\n{state['tweet']}\n\n"
+            f"Editor feedback:\n{state['feedback']}\n\n"
+            "Rewrite the tweet to address all feedback while staying under 280 characters."
+        )),
+    ]
+    improved = optimizer_llm.invoke(messages).content
+    return {
+        "tweet": improved,
+        "iteration": state["iteration"] + 1,
+        "tweet_history": [improved],
+    }
+```
+
+#### Step 4: Write the Routing Function
+
+This is the **brain of the loop**. It runs right after `evaluate_tweet` and decides:
+- If the tweet is `"approved"` **OR** we've hit `max_iteration`, return `"approved"` (which maps to `END`).
+- Otherwise, return `"needs_improvement"` (which maps to `"optimize"`).
+
+```python
+def route_evaluation(state: TweetState) -> Literal["approved", "needs_improvement"]:
+    if state["evaluation"] == "approved" or state["iteration"] >= state["max_iteration"]:
+        return "approved"
+    return "needs_improvement"
+```
+
+#### Step 5: Wire the Graph, Compile, and Run
+
+Notice the two lines that create the cycle:
+1. `builder.add_conditional_edges("evaluate", route_evaluation, {"approved": END, "needs_improvement": "optimize"})`
+2. `builder.add_edge("optimize", "evaluate")` — sends the refined tweet right back to the evaluator.
+
+```python
+builder = StateGraph(TweetState)
+
+builder.add_node("generate", generate_tweet)
+builder.add_node("evaluate", evaluate_tweet)
+builder.add_node("optimize", optimize_tweet)
+
+builder.add_edge(START, "generate")
+builder.add_edge("generate", "evaluate")
+builder.add_conditional_edges(
+    "evaluate",
+    route_evaluation,
+    {
+        "approved": END,
+        "needs_improvement": "optimize",
+    },
+)
+builder.add_edge("optimize", "evaluate")
+
+graph = builder.compile()
+
+initial_state = {
+    "topic": "Why LangGraph beats simple LLM chains for agents",
+    "iteration": 1,
+    "max_iteration": 5,
+    "tweet_history": [],
+    "feedback_history": [],
+}
+
+final_state = graph.invoke(initial_state)
+
+print("Final Tweet:\n", final_state["tweet"])
+print("\nTotal Iterations:", final_state["iteration"])
+print("Drafts Generated:", len(final_state["tweet_history"]))
+```
+
+---
+
+### 5.4 Step-by-Step Execution Trace
+
+Suppose `max_iteration = 5` and the first draft is rejected once before being approved:
+
+1. **Superstep 1 (`generate`):** Creates Draft 1, appends to `tweet_history` (`len = 1`).
+2. **Superstep 2 (`evaluate`):** Critic returns `evaluation = "needs_improvement"` + feedback, appends to `feedback_history`.
+3. **Router (`route_evaluation`):** `evaluation != "approved"` and `iteration (1) < 5` $\rightarrow$ routes to `optimize`.
+4. **Superstep 3 (`optimize`):** Rewrites tweet into Draft 2, increments `iteration` to `2`, appends Draft 2 to `tweet_history` (`len = 2`).
+5. **Superstep 4 (`evaluate`):** Critic evaluates Draft 2 and returns `evaluation = "approved"`.
+6. **Router (`route_evaluation`):** `evaluation == "approved"` $\rightarrow$ routes to `END`.
+
+---
+
+### 5.5 Key Takeaways from Chapter 5
+
+1. **Cycles = Conditional Edge + Back-Edge:** An iterative loop in LangGraph is simply a `add_conditional_edges` call that can route back to an earlier node (e.g., `optimize -> evaluate`).
+2. **Always bound your loops:** Combine `iteration` / `max_iteration` in state with a clear exit condition in your routing function so the graph never loops forever.
+3. **Use `operator.add` for auditability:** Accumulating `tweet_history` and `feedback_history` lets you debug how the agent improved across iterations.
+4. **Separate Generator, Evaluator, and Optimizer roles:** Using distinct system prompts (or even different models/temperatures) for generation vs. evaluation produces much stronger self-correction.
