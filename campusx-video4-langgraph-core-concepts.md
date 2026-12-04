@@ -6,6 +6,7 @@
 > - **Chapter 3 (Video 6):** *Parallel Workflows in LangGraph* ([YouTube](https://www.youtube.com/watch?v=O6ryuSpqdOw&list=PLKnIA16_RmvYsvB8qkUQuJmJNuiCUJFPL&index=7))
 > - **Chapter 4 (Video 7):** *Conditional Workflows in LangGraph* ([YouTube](https://www.youtube.com/watch?v=I-dvZqTz-Wc&list=PLKnIA16_RmvYsvB8qkUQuJmJNuiCUJFPL&index=8))
 > - **Chapter 5 (Video 8):** *Iterative Workflows in LangGraph* ([YouTube](https://www.youtube.com/watch?v=7CbSqrovcsE&list=PLKnIA16_RmvYsvB8qkUQuJmJNuiCUJFPL&index=9))
+> - **Chapter 6 (Video 9):** *How to build a Chatbot using LangGraph* ([YouTube](https://www.youtube.com/watch?v=51Ve2tE3Zns&t=5s))
 >
 > Expanded with patterns, visualizations, and code examples from the official **LangGraph Python Graph API** documentation.
 > *(Note: Since raw video/caption streaming was not directly available, the chapter structure and topic flow follow the indexed video breakdowns, while code examples and runtime details are aligned with official LangGraph docs.)*
@@ -1830,3 +1831,240 @@ Suppose `max_iteration = 5` and the first draft is rejected once before being ap
 2. **Always bound your loops:** Combine `iteration` / `max_iteration` in state with a clear exit condition in your routing function so the graph never loops forever.
 3. **Use `operator.add` for auditability:** Accumulating `tweet_history` and `feedback_history` lets you debug how the agent improved across iterations.
 4. **Separate Generator, Evaluator, and Optimizer roles:** Using distinct system prompts (or even different models/temperatures) for generation vs. evaluation produces much stronger self-correction.
+
+---
+
+## Chapter 6: Building a Chatbot using LangGraph (Video 9)
+
+### 6.1 The Core Problem: LLMs Are Stateless by Default
+
+Every raw LLM API call (e.g., `llm.invoke("Hi, I'm Nitish")`) is **completely stateless**. The model server does not remember your previous request. If you send a second request `"What is my name?"`, the LLM has no idea who you are unless **your application** sends the entire prior conversation back in the prompt.
+
+To turn a stateless LLM into a stateful chatbot, your architecture must solve four engineering problems:
+1. **Structured Message Representation:** Distinguishing who said what (`SystemMessage`, `HumanMessage`, `AIMessage`, `ToolMessage`).
+2. **State Accumulation (Reducers):** Appending new messages to the existing conversation history without accidentally overwriting or duplicating earlier turns.
+3. **Persistence Across Invocations:** Saving the state somewhere outside Python's temporary call stack so that when `graph.invoke()` finishes, the conversation isn't lost.
+4. **Session Isolation (`thread_id`):** Keeping User A's conversation completely separate from User B's conversation when both hit the same compiled graph.
+
+```mermaid
+flowchart LR
+    S((START)) --> C[chat_node]
+    C --> E((END))
+```
+
+At first glance, a 1-node graph (`START -> chat_node -> END`) looks trivial. The real engineering power comes from **what wraps that node**: the `add_messages` reducer, the **Checkpointer** (Pregel persistence layer), and **thread-scoped state snapshots**.
+
+---
+
+### 6.2 Message Types & Why `BaseMessage` Matters
+
+In LangChain/LangGraph, conversations are not stored as raw strings. They are stored as a list of **`BaseMessage`** subclasses:
+
+| Message Class | Role in Conversation | Typical Use |
+| :--- | :--- | :--- |
+| **`SystemMessage`** | `system` | Sets behavior, persona, or constraints at the start of the conversation. |
+| **`HumanMessage`** | `user` | Represents input from the end user. |
+| **`AIMessage`** | `assistant` | Represents the model's reply (including `tool_calls`, token usage metadata, and a unique `id`). |
+| **`ToolMessage`** | `tool` | Carries the output of a tool call back to the LLM (linked via `tool_call_id`). |
+
+Why use message objects instead of plain strings?
+- **Role separation:** The LLM needs to know which text came from the user vs. its own previous outputs so it doesn't hallucinate or continue the wrong speaker's turn.
+- **Metadata & IDs:** Every `BaseMessage` can carry an `id` (auto-generated UUID if not provided), `response_metadata` (token counts, model name, finish reason), and `additional_kwargs`. The `id` field is critical for how `add_messages` works.
+
+---
+
+### 6.3 Deep Dive: `ChatState` and How `add_messages` Works Internally
+
+If you define a `TypedDict` state **without** a reducer:
+
+```python
+class BrokenChatState(TypedDict):
+    messages: list[BaseMessage]  # ❌ No reducer!
+```
+
+Every time a node returns `{"messages": [response]}`, LangGraph **overwrites** `state["messages"]` with `[response]`. The entire conversation history is wiped out on every turn.
+
+To fix this, you attach the **`add_messages`** reducer using `Annotated`:
+
+```python
+from typing import Annotated
+from typing_extensions import TypedDict
+from langchain_core.messages import BaseMessage
+from langgraph.graph.message import add_messages
+
+class ChatState(TypedDict):
+    messages: Annotated[list[BaseMessage], add_messages]
+```
+
+> **Shortcut:** LangGraph also ships `MessagesState` (`from langgraph.graph import MessagesState`), which is a pre-built `TypedDict` containing `messages: Annotated[list[AnyMessage], add_messages]`. You can subclass it if you want extra fields (e.g., `class MyState(MessagesState): user_name: str`).
+
+#### How `add_messages` Differs from `operator.add`
+
+You might wonder: *why not just use `Annotated[list[BaseMessage], operator.add]`?*
+
+Both append lists, but `add_messages` does **three extra things** that `operator.add` cannot do:
+1. **Automatic Deserialization / Coercion:** If you pass a dict like `{"role": "user", "content": "hi"}` or a tuple `("user", "hi")`, `add_messages` converts it into a proper `HumanMessage` object before storing it. `operator.add` would just store the raw dict and crash downstream code expecting `.content`.
+2. **ID-Based Upserts (Update in Place):** Every message has an `id`. If a node returns a message whose `id` **already exists** in `state["messages"]`, `add_messages` **replaces** the old message at that index instead of appending a duplicate. This is essential for:
+   - Streaming/editing a message in place.
+   - Human-in-the-loop workflows where a human modifies an `AIMessage` before resuming.
+3. **Message Deletion (`RemoveMessage`):** If you pass `RemoveMessage(id="...")`, `add_messages` removes that message from the list—useful for trimming old context to stay within token limits.
+
+---
+
+### 6.4 Building & Compiling the Basic Chatbot Graph
+
+```python
+from langchain_openai import ChatOpenAI
+from langchain_core.messages import HumanMessage
+from langgraph.graph import StateGraph, START, END
+
+llm = ChatOpenAI(model="gpt-4o-mini")
+
+def chat_node(state: ChatState) -> dict:
+    """
+    Reads the full conversation history from state["messages"],
+    sends it to the LLM, and returns the new AIMessage wrapped in a list.
+    """
+    messages = state["messages"]
+    response = llm.invoke(messages)
+    # Return ONLY the new message. The add_messages reducer handles appending it
+    # to the existing state["messages"] list.
+    return {"messages": [response]}
+
+# 1. Initialize the graph builder with the state schema
+builder = StateGraph(ChatState)
+
+# 2. Register the node
+builder.add_node("chat_node", chat_node)
+
+# 3. Wire the edges: START -> chat_node -> END
+builder.add_edge(START, "chat_node")
+builder.add_edge("chat_node", END)
+
+# 4. Compile into a runnable Pregel graph
+chatbot = builder.compile()
+```
+
+#### What Happens When You Call `chatbot.invoke(...)`?
+1. **Input Application:** LangGraph takes `{"messages": [HumanMessage(content="Hi, I'm Nitish!")]}` and runs `add_messages([], [HumanMessage(...)])`.
+2. **Superstep 1 (`chat_node`):** `chat_node` receives `state` containing `[HumanMessage("Hi, I'm Nitish!")]`. It calls `llm.invoke(messages)` and returns `{"messages": [AIMessage("Hello Nitish! How can I help?")]}`.
+3. **Reducer Execution:** LangGraph runs `add_messages` again, combining `[HumanMessage(...)]` with `[AIMessage(...)]`.
+4. **Termination:** The edge `chat_node -> END` is followed, and `invoke()` returns the final `ChatState` containing both messages.
+
+**The Limitation:** Because `chatbot` was compiled *without* a checkpointer, its state lives only for the duration of that single `invoke()` call. Calling `chatbot.invoke()` a second time starts from an empty `[]` again.
+
+---
+
+### 6.5 Persistence & Memory: How Checkpointers Work
+
+To give the chatbot memory across multiple `invoke()` calls, you compile the graph with a **Checkpointer**.
+
+```mermaid
+flowchart LR
+    U[User Input + thread_id] --> CP[(Checkpointer / DB)]
+    CP -->|1. Load latest checkpoint| G[LangGraph: add_messages + chat_node]
+    G -->|2. Save new checkpoint| CP
+    G --> R[Return AI Response]
+```
+
+#### What Is a Checkpoint?
+At the end of **every superstep**, if a checkpointer is attached, LangGraph serializes a **StateSnapshot** (called a `Checkpoint`) and saves it under:
+- **`thread_id`**: Identifies the conversation/session (e.g., `"user-42-session-1"`).
+- **`checkpoint_id`**: A monotonically increasing UUID for that specific step in the conversation.
+
+When you call `graph.invoke(new_input, config={"configurable": {"thread_id": "user-42-session-1"}})`:
+1. LangGraph queries the checkpointer for the **latest checkpoint** matching `thread_id`.
+2. It loads the saved `messages` list into state.
+3. It applies your `new_input` using `add_messages` (appending the new `HumanMessage` to the loaded history).
+4. It runs `chat_node` with the **full** history.
+5. It saves a new checkpoint with the updated `messages` list.
+
+#### Option A: `MemorySaver` (In-Memory, for Development & Testing)
+
+`MemorySaver` stores checkpoints in a Python dictionary in RAM. It is fast and requires zero setup, **but all data is lost when the Python process restarts**.
+
+```python
+from langgraph.checkpoint.memory import MemorySaver
+
+checkpointer = MemorySaver()
+chatbot_with_memory = builder.compile(checkpointer=checkpointer)
+
+# Thread 1: Nitish's conversation
+config_1 = {"configurable": {"thread_id": "thread-1"}}
+
+chatbot_with_memory.invoke(
+    {"messages": [HumanMessage(content="Hi, my name is Nitish.")]},
+    config=config_1,
+)
+
+# Second call on the SAME thread_id -> remembers Turn 1
+res_1 = chatbot_with_memory.invoke(
+    {"messages": [HumanMessage(content="What is my name?")]},
+    config=config_1,
+)
+print(res_1["messages"][-1].content)  # -> "Your name is Nitish."
+
+# Thread 2: A completely different user -> isolated state
+config_2 = {"configurable": {"thread_id": "thread-2"}}
+res_2 = chatbot_with_memory.invoke(
+    {"messages": [HumanMessage(content="What is my name?")]},
+    config=config_2,
+)
+print(res_2["messages"][-1].content)  # -> "I don't know your name yet."
+```
+
+#### Option B: `SqliteSaver` (Disk-Persisted, for Local Apps & Prototypes)
+
+`SqliteSaver` writes checkpoints to a local `.db` file so conversations survive server restarts.
+
+```python
+import sqlite3
+from langgraph.checkpoint.sqlite import SqliteSaver
+
+# check_same_thread=False is required because web frameworks (Streamlit, FastAPI)
+# may handle requests on different worker threads than the one that opened the connection.
+conn = sqlite3.connect("chatbot.db", check_same_thread=False)
+checkpointer = SqliteSaver(conn)
+
+chatbot_persistent = builder.compile(checkpointer=checkpointer)
+```
+
+> **Production Note:** For multi-server production deployments, swap `SqliteSaver` for `PostgresSaver` (`langgraph-checkpoint-postgres`)—the graph code and `config` stay identical.
+
+---
+
+### 6.6 Interactive Chat Loop & Streaming
+
+In a real chatbot, waiting for the entire LLM response before showing anything feels slow. LangGraph's `.stream()` method lets you stream updates as they happen:
+
+- **`stream_mode="values"`**: Yields the **entire `ChatState`** after each superstep.
+- **`stream_mode="updates"`**: Yields **only the node's return dict** (e.g., `{"chat_node": {"messages": [AIMessage(...)]}}`).
+- **`stream_mode="messages"`**: Yields **individual LLM tokens** `(message_chunk, metadata)` as the model generates them—ideal for ChatGPT-style typing effects in a UI.
+
+```python
+config = {"configurable": {"thread_id": "cli-session-1"}}
+
+while True:
+    user_input = input("You: ")
+    if user_input.strip().lower() in {"exit", "quit"}:
+        break
+
+    print("AI: ", end="", flush=True)
+    for chunk, metadata in chatbot_with_memory.stream(
+        {"messages": [HumanMessage(content=user_input)]},
+        config=config,
+        stream_mode="messages",
+    ):
+        if chunk.content:
+            print(chunk.content, end="", flush=True)
+    print()  # Newline after full response
+```
+
+---
+
+### 6.7 Summary & Key Takeaways (Chapter 6)
+
+1. **LLMs are stateless; LangGraph makes them stateful:** By storing `messages` in `ChatState` and passing the full history to `llm.invoke(state["messages"])`, the model sees prior turns.
+2. **`add_messages` is more than list concatenation:** It coerces dict/tuple inputs into `BaseMessage` objects, deduplicates/updates messages by `id`, and supports `RemoveMessage`.
+3. **Checkpointers (`MemorySaver`, `SqliteSaver`) decouple memory from execution:** They snapshot state at every superstep, keyed by `thread_id`, so conversations persist across `invoke()` calls and server restarts.
+4. **Streaming (`stream_mode="messages"`)** enables real-time token-by-token output without changing your graph definition.
